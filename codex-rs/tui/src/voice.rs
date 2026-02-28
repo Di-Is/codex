@@ -16,6 +16,10 @@ use cpal::traits::StreamTrait;
 use hound::SampleFormat;
 use hound::WavSpec;
 use hound::WavWriter;
+use reqwest::Url;
+use reqwest::header::HeaderMap;
+use reqwest::header::HeaderName;
+use reqwest::header::HeaderValue;
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -32,10 +36,11 @@ const MODEL_AUDIO_SAMPLE_RATE: u32 = 24_000;
 const MODEL_AUDIO_CHANNELS: u16 = 1;
 
 struct TranscriptionAuthContext {
-    mode: AuthMode,
-    bearer_token: String,
+    mode: Option<AuthMode>,
+    bearer_token: Option<String>,
     chatgpt_account_id: Option<String>,
     chatgpt_base_url: String,
+    model_provider: codex_core::ModelProviderInfo,
 }
 
 pub struct RecordedAudio {
@@ -211,6 +216,7 @@ pub fn transcribe_async(
     audio: RecordedAudio,
     context: Option<String>,
     tx: AppEventSender,
+    config: Config,
 ) {
     std::thread::spawn(move || {
         // Enforce minimum duration to avoid garbage outputs.
@@ -246,8 +252,9 @@ pub fn transcribe_async(
 
         let tx2 = tx.clone();
         let id2 = id.clone();
-        let res: Result<String, String> = rt
-            .block_on(async move { transcribe_bytes(wav_bytes, context, duration_seconds).await });
+        let res: Result<String, String> = rt.block_on(async move {
+            transcribe_bytes(wav_bytes, context, duration_seconds, &config).await
+        });
 
         match res {
             Ok(text) => {
@@ -763,75 +770,160 @@ fn normalize_chatgpt_base_url(input: &str) -> String {
     base_url
 }
 
-async fn resolve_auth() -> Result<TranscriptionAuthContext, String> {
+async fn resolve_auth(config: &Config) -> Result<TranscriptionAuthContext, String> {
     let codex_home = find_codex_home().map_err(|e| format!("failed to find codex home: {e}"))?;
-    let auth = CodexAuth::from_auth_storage(&codex_home, AuthCredentialsStoreMode::Auto)
-        .map_err(|e| format!("failed to read auth.json: {e}"))?
-        .ok_or_else(|| "No Codex auth is configured; please run `codex login`".to_string())?;
+    let auth = match CodexAuth::from_auth_storage(&codex_home, AuthCredentialsStoreMode::Auto) {
+        Ok(auth) => auth,
+        Err(e) if !config.model_provider.requires_openai_auth => {
+            trace!("failed to read auth.json (ignored for provider auth): {e}");
+            None
+        }
+        Err(e) => return Err(format!("failed to read auth.json: {e}")),
+    };
+    if config.model_provider.requires_openai_auth && auth.is_none() {
+        return Err("No Codex auth is configured; please run `codex login`".to_string());
+    }
 
-    let chatgpt_account_id = auth.get_account_id();
-
-    let token = auth
-        .get_token()
+    let auth_mode = auth.as_ref().map(CodexAuth::api_auth_mode);
+    let auth_token = auth
+        .as_ref()
+        .map(CodexAuth::get_token)
+        .transpose()
         .map_err(|e| format!("failed to get auth token: {e}"))?;
-    let config = Config::load_with_cli_overrides(Vec::new())
-        .await
-        .map_err(|e| format!("failed to load config: {e}"))?;
+    let chatgpt_account_id = auth.as_ref().and_then(CodexAuth::get_account_id);
+    let bearer_token = config
+        .model_provider
+        .api_key()
+        .map_err(|e| format!("failed to load model provider api key: {e}"))?
+        .or(config.model_provider.experimental_bearer_token.clone())
+        .or(auth_token);
     Ok(TranscriptionAuthContext {
-        mode: auth.api_auth_mode(),
-        bearer_token: token,
+        mode: auth_mode,
+        bearer_token,
         chatgpt_account_id,
         chatgpt_base_url: normalize_chatgpt_base_url(&config.chatgpt_base_url),
+        model_provider: config.model_provider.clone(),
     })
+}
+
+fn provider_transcriptions_endpoint(
+    model_provider: &codex_core::ModelProviderInfo,
+) -> Result<String, String> {
+    let base_url = model_provider
+        .base_url
+        .clone()
+        .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+    let mut endpoint = Url::parse(&format!(
+        "{}/audio/transcriptions",
+        base_url.trim_end_matches('/')
+    ))
+    .map_err(|e| format!("invalid model provider base_url `{base_url}`: {e}"))?;
+    if let Some(query_params) = model_provider.query_params.as_ref() {
+        let mut pairs = endpoint.query_pairs_mut();
+        for (key, value) in query_params {
+            pairs.append_pair(key, value);
+        }
+    }
+    Ok(endpoint.to_string())
+}
+
+fn build_provider_headers(model_provider: &codex_core::ModelProviderInfo) -> HeaderMap {
+    build_provider_headers_with_env(model_provider, |env_var| std::env::var(env_var).ok())
+}
+
+fn build_provider_headers_with_env<F>(
+    model_provider: &codex_core::ModelProviderInfo,
+    get_env: F,
+) -> HeaderMap
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let capacity = model_provider.http_headers.as_ref().map_or(0, std::collections::HashMap::len)
+        + model_provider
+            .env_http_headers
+            .as_ref()
+            .map_or(0, std::collections::HashMap::len);
+    let mut headers = HeaderMap::with_capacity(capacity);
+    if let Some(static_headers) = model_provider.http_headers.as_ref() {
+        for (key, value) in static_headers {
+            if let (Ok(name), Ok(header_value)) =
+                (HeaderName::try_from(key), HeaderValue::try_from(value))
+            {
+                headers.insert(name, header_value);
+            }
+        }
+    }
+    if let Some(env_headers) = model_provider.env_http_headers.as_ref() {
+        for (header, env_var) in env_headers {
+            if let Some(val) = get_env(env_var)
+                && !val.trim().is_empty()
+                && let (Ok(name), Ok(header_value)) =
+                    (HeaderName::try_from(header), HeaderValue::try_from(val))
+            {
+                headers.insert(name, header_value);
+            }
+        }
+    }
+    headers
 }
 
 async fn transcribe_bytes(
     wav_bytes: Vec<u8>,
     context: Option<String>,
     duration_seconds: f32,
+    config: &Config,
 ) -> Result<String, String> {
-    let auth = resolve_auth().await?;
+    let auth = resolve_auth(config).await?;
     let client = reqwest::Client::new();
     let audio_bytes = wav_bytes.len();
     let prompt_for_log = context.as_deref().unwrap_or("").to_string();
-    let (endpoint, request) =
-        if matches!(auth.mode, AuthMode::Chatgpt | AuthMode::ChatgptAuthTokens) {
-            let part = reqwest::multipart::Part::bytes(wav_bytes)
-                .file_name("audio.wav")
-                .mime_str("audio/wav")
-                .map_err(|e| format!("failed to set mime: {e}"))?;
-            let form = reqwest::multipart::Form::new().part("file", part);
-            let endpoint = format!("{}/transcribe", auth.chatgpt_base_url);
-            let mut req = client
-                .post(&endpoint)
-                .bearer_auth(&auth.bearer_token)
-                .multipart(form)
-                .header("User-Agent", get_codex_user_agent());
-            if let Some(acc) = auth.chatgpt_account_id {
-                req = req.header("ChatGPT-Account-Id", acc);
-            }
-            (endpoint, req)
-        } else {
-            let part = reqwest::multipart::Part::bytes(wav_bytes)
-                .file_name("audio.wav")
-                .mime_str("audio/wav")
-                .map_err(|e| format!("failed to set mime: {e}"))?;
-            let mut form = reqwest::multipart::Form::new()
-                .text("model", AUDIO_MODEL)
-                .part("file", part);
-            if let Some(context) = context {
-                form = form.text("prompt", context);
-            }
-            let endpoint = "https://api.openai.com/v1/audio/transcriptions".to_string();
-            (
-                endpoint,
-                client
-                    .post("https://api.openai.com/v1/audio/transcriptions")
-                    .bearer_auth(&auth.bearer_token)
-                    .multipart(form)
-                    .header("User-Agent", get_codex_user_agent()),
-            )
-        };
+    let (endpoint, request) = if auth.model_provider.requires_openai_auth
+        && matches!(
+            auth.mode,
+            Some(AuthMode::Chatgpt | AuthMode::ChatgptAuthTokens)
+        ) {
+        let token = auth
+            .bearer_token
+            .as_ref()
+            .ok_or_else(|| "missing auth token for ChatGPT transcription".to_string())?;
+        let part = reqwest::multipart::Part::bytes(wav_bytes)
+            .file_name("audio.wav")
+            .mime_str("audio/wav")
+            .map_err(|e| format!("failed to set mime: {e}"))?;
+        let form = reqwest::multipart::Form::new().part("file", part);
+        let endpoint = format!("{}/transcribe", auth.chatgpt_base_url);
+        let mut req = client
+            .post(&endpoint)
+            .bearer_auth(token)
+            .multipart(form)
+            .header("User-Agent", get_codex_user_agent());
+        if let Some(acc) = auth.chatgpt_account_id {
+            req = req.header("ChatGPT-Account-Id", acc);
+        }
+        (endpoint, req)
+    } else {
+        let token = auth.bearer_token.as_ref();
+        let part = reqwest::multipart::Part::bytes(wav_bytes)
+            .file_name("audio.wav")
+            .mime_str("audio/wav")
+            .map_err(|e| format!("failed to set mime: {e}"))?;
+        let mut form = reqwest::multipart::Form::new()
+            .text("model", AUDIO_MODEL)
+            .part("file", part);
+        if let Some(context) = context {
+            form = form.text("prompt", context);
+        }
+        let endpoint = provider_transcriptions_endpoint(&auth.model_provider)?;
+        let mut req = client
+            .post(&endpoint)
+            .multipart(form)
+            .header("User-Agent", get_codex_user_agent())
+            .headers(build_provider_headers(&auth.model_provider));
+        if let Some(token) = token {
+            req = req.bearer_auth(token);
+        }
+        (endpoint, req)
+    };
 
     let audio_kib = audio_bytes as f32 / 1024.0;
     let mode = auth.mode;
@@ -873,9 +965,15 @@ async fn transcribe_bytes(
 #[cfg(test)]
 mod tests {
     use super::RecordedAudio;
+    use super::build_provider_headers;
+    use super::build_provider_headers_with_env;
     use super::convert_pcm16;
     use super::encode_wav_normalized;
+    use super::provider_transcriptions_endpoint;
+    use codex_core::built_in_model_providers;
+    use codex_core::ModelProviderInfo;
     use pretty_assertions::assert_eq;
+    use std::collections::HashMap;
     use std::io::Cursor;
 
     #[test]
@@ -904,5 +1002,78 @@ mod tests {
         assert_eq!(spec.channels, 1);
         assert_eq!(spec.sample_rate, 24_000);
         assert_eq!(samples, vec![8_426, 29_490]);
+    }
+
+    fn azure_provider_base() -> ModelProviderInfo {
+        ModelProviderInfo {
+            name: "Azure".to_string(),
+            base_url: Some(
+                "https://example.openai.azure.com/openai/deployments/transcribe".to_string(),
+            ),
+            requires_openai_auth: false,
+            ..built_in_model_providers()["openai"].clone()
+        }
+    }
+
+    #[test]
+    fn provider_transcriptions_endpoint_appends_path_and_query_params() {
+        let provider = ModelProviderInfo {
+            query_params: Some(HashMap::from([(
+                "api-version".to_string(),
+                "2025-04-01-preview".to_string(),
+            )])),
+            ..azure_provider_base()
+        };
+        let endpoint = provider_transcriptions_endpoint(&provider).expect("endpoint should parse");
+        assert_eq!(
+            endpoint,
+            "https://example.openai.azure.com/openai/deployments/transcribe/audio/transcriptions?api-version=2025-04-01-preview"
+        );
+    }
+
+    #[test]
+    fn build_provider_headers_merges_static_and_env() {
+        let provider = ModelProviderInfo {
+            http_headers: Some(HashMap::from([(
+                "X-Static".to_string(),
+                "static-value".to_string(),
+            )])),
+            env_http_headers: Some(HashMap::from([(
+                "X-Api-Key".to_string(),
+                "CODEX_TEST_AUDIO_HEADER".to_string(),
+            )])),
+            ..azure_provider_base()
+        };
+        let headers = build_provider_headers_with_env(&provider, |env_var| {
+            if env_var == "CODEX_TEST_AUDIO_HEADER" {
+                Some("dynamic-value".to_string())
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            headers
+                .get("X-Static")
+                .and_then(|v| v.to_str().ok())
+                .expect("missing static header"),
+            "static-value"
+        );
+        assert_eq!(
+            headers
+                .get("X-Api-Key")
+                .and_then(|v| v.to_str().ok())
+                .expect("missing env header"),
+            "dynamic-value"
+        );
+
+        // Also verify the production wrapper compiles and preserves static headers.
+        let static_only_headers = build_provider_headers(&provider);
+        assert_eq!(
+            static_only_headers
+                .get("X-Static")
+                .and_then(|v| v.to_str().ok())
+                .expect("missing static header"),
+            "static-value"
+        );
     }
 }

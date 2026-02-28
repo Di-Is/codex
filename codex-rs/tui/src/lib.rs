@@ -205,6 +205,7 @@ mod voice {
         _audio: RecordedAudio,
         _context: Option<String>,
         tx: AppEventSender,
+        _config: Config,
     ) {
         tx.send(AppEvent::TranscriptionFailed {
             id,

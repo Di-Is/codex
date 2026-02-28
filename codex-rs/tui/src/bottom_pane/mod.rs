@@ -27,6 +27,7 @@ use crate::render::renderable::Renderable;
 use crate::render::renderable::RenderableItem;
 use crate::tui::FrameRequester;
 use bottom_pane_view::BottomPaneView;
+use codex_core::config::Config;
 use codex_core::features::Features;
 use codex_core::skills::model::SkillMetadata;
 use codex_file_search::FileMatch;
@@ -188,6 +189,7 @@ pub(crate) struct BottomPaneParams {
     pub(crate) disable_paste_burst: bool,
     pub(crate) animations_enabled: bool,
     pub(crate) skills: Option<Vec<SkillMetadata>>,
+    pub(crate) codex_config: Option<Config>,
 }
 
 impl BottomPane {
@@ -201,6 +203,7 @@ impl BottomPane {
             disable_paste_burst,
             animations_enabled,
             skills,
+            codex_config,
         } = params;
         let mut composer = ChatComposer::new(
             has_input_focus,
@@ -211,6 +214,9 @@ impl BottomPane {
         );
         composer.set_frame_requester(frame_requester.clone());
         composer.set_skill_mentions(skills);
+        if let Some(config) = codex_config {
+            composer.set_codex_config(config);
+        }
         Self {
             composer,
             view_stack: Vec::new(),
@@ -1141,6 +1147,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            codex_config: None,
         });
         pane.push_approval_request(exec_request(), &features);
         assert_eq!(CancellationEvent::Handled, pane.on_ctrl_c());
@@ -1164,6 +1171,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            codex_config: None,
         });
 
         // Create an approval modal (active view).
@@ -1198,6 +1206,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            codex_config: None,
         });
 
         // Start a running task so the status indicator is active above the composer.
@@ -1265,6 +1274,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            codex_config: None,
         });
 
         // Begin a task: show initial status.
@@ -1292,6 +1302,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            codex_config: None,
         });
 
         // Activate spinner (status view replaces composer) with no live ring.
@@ -1323,6 +1334,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            codex_config: None,
         });
 
         pane.set_task_running(true);
@@ -1346,6 +1358,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            codex_config: None,
         });
 
         pane.set_task_running(true);
@@ -1375,6 +1388,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            codex_config: None,
         });
 
         pane.set_task_running(true);
@@ -1408,6 +1422,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            codex_config: None,
         });
 
         pane.set_task_running(true);
@@ -1436,6 +1451,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            codex_config: None,
         });
 
         pane.set_task_running(true);
@@ -1463,6 +1479,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            codex_config: None,
         });
 
         pane.set_remote_image_urls(vec![
@@ -1492,6 +1509,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            codex_config: None,
         });
 
         pane.set_remote_image_urls(vec!["https://example.com/one.png".to_string()]);
@@ -1526,6 +1544,7 @@ mod tests {
                 path_to_skills_md: PathBuf::from("test-skill"),
                 scope: SkillScope::User,
             }]),
+            codex_config: None,
         });
 
         pane.set_task_running(true);
@@ -1564,6 +1583,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            codex_config: None,
         });
 
         pane.set_task_running(true);
@@ -1599,6 +1619,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            codex_config: None,
         });
 
         pane.set_task_running(true);
@@ -1655,6 +1676,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            codex_config: None,
         });
 
         let on_ctrl_c_calls = Rc::new(Cell::new(0));
@@ -1703,6 +1725,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            codex_config: None,
         });
 
         let handle_calls = Rc::new(Cell::new(0));

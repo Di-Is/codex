@@ -207,6 +207,7 @@ use crate::tui::FrameRequester;
 use crate::ui_consts::LIVE_PREFIX_COLS;
 use codex_chatgpt::connectors;
 use codex_chatgpt::connectors::AppInfo;
+use codex_core::config::Config;
 use codex_core::skills::model::SkillMetadata;
 use codex_file_search::FileMatch;
 use std::cell::RefCell;
@@ -399,6 +400,7 @@ pub(crate) struct ChatComposer {
     windows_degraded_sandbox_active: bool,
     status_line_value: Option<Line<'static>>,
     status_line_enabled: bool,
+    codex_config: Option<Config>,
 }
 
 #[derive(Clone, Debug)]
@@ -505,6 +507,7 @@ impl ChatComposer {
             windows_degraded_sandbox_active: false,
             status_line_value: None,
             status_line_enabled: false,
+            codex_config: None,
         };
         // Apply configuration via the setter to keep side-effects centralized.
         this.set_disable_paste_burst(disable_paste_burst);
@@ -596,6 +599,10 @@ impl ChatComposer {
             self.voice_state.space_hold_trigger = None;
             self.voice_state.space_hold_repeat_seen = false;
         }
+    }
+
+    pub(crate) fn set_codex_config(&mut self, config: Config) {
+        self.codex_config = Some(config);
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -3839,10 +3846,17 @@ impl ChatComposer {
 
                 // Initialize with first spinner frame immediately.
                 let _ = self.textarea.update_named_element_by_id(&id, "⠋");
+                let Some(config) = self.codex_config.clone() else {
+                    self.app_event_tx.send(AppEvent::TranscriptionFailed {
+                        id,
+                        error: "voice transcription config is unavailable".to_string(),
+                    });
+                    return true;
+                };
                 // Spawn animated braille spinner until transcription finishes (or times out).
                 self.spawn_transcribing_spinner(id.clone());
                 let tx = self.app_event_tx.clone();
-                crate::voice::transcribe_async(id, audio, Some(prompt_source), tx);
+                crate::voice::transcribe_async(id, audio, Some(prompt_source), tx, config);
                 true
             }
             Err(e) => {
